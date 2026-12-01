@@ -1,0 +1,21 @@
+{"id": "jha-1", "question": "What are the basic steps of a job hazard analysis?", "expected_source_substr": "osha3071", "notes": "JHA booklet"}
+{"id": "emerg-1", "question": "What should an emergency action plan include?", "expected_source_substr": "osha3088", "notes": "Workplace emergencies"}
+{"id": "elec-1", "question": "What are common electrical hazards in the workplace?", "expected_source_substr": "osha3075", "notes": "Electrical hazards"}
+{"id": "loto-1", "question": "What is lockout/tagout and when is it required?", "expected_source_substr": "osha3120", "notes": "Control of hazardous energy"}
+{"id": "loto-2", "question": "What is the difference between a lockout device and a tagout device?", "expected_source_substr": "osha3120", "notes": "LOTO devices"}
+{"id": "ppe-1", "question": "When is personal protective equipment required?", "expected_source_substr": "osha3151", "notes": "PPE booklet"}
+{"id": "fall-1", "question": "What fall protection options exist for construction work at height?", "expected_source_substr": "osha3912", "notes": "Fall protection"}
+{"id": "fall-2", "question": "How should employers train workers on fall prevention?", "expected_source_substr": "osha3666", "notes": "Fall prevention training guide"}
+{"id": "scaffold-1", "question": "What are basic scaffold footing and fall protection requirements?", "expected_source_substr": "osha3150", "notes": "Scaffold use guide"}
+{"id": "ladder-1", "question": "What are safe practices for using portable ladders?", "expected_source_substr": "ladder", "notes": "Ladder safety"}
+{"id": "excav-1", "question": "What protective systems are used for trench excavations?", "expected_source_substr": "osha3080", "notes": "Excavations"}
+{"id": "confined-1", "question": "What makes a space a permit-required confined space?", "expected_source_substr": "osha3138", "notes": "Confined spaces"}
+{"id": "hazcom-1", "question": "What must a hazard communication program include for employers that use hazardous chemicals?", "expected_source_substr": "osha3695", "notes": "HazCom small entity guide"}
+{"id": "silica-1", "question": "How should employers control worker exposure to crystalline silica?", "expected_source_substr": "osha3681", "notes": "Silica"}
+{"id": "psm-1", "question": "What is process safety management and which employers does it cover?", "expected_source_substr": "osha3132", "notes": "PSM"}
+{"id": "machine-1", "question": "How can employers safeguard equipment to prevent amputations?", "expected_source_substr": "osha3170", "notes": "Machine guarding / amputations"}
+{"id": "blood-1", "question": "What protections does OSHA require for bloodborne pathogens?", "expected_source_substr": "osha3186", "notes": "Bloodborne pathogens"}
+{"id": "hearing-1", "question": "When is a hearing conservation program required?", "expected_source_substr": "osha3074", "notes": "Hearing conservation"}
+{"id": "construction-1", "question": "What major construction hazards does the Construction Industry Digest cover?", "expected_source_substr": "osha2202", "notes": "Construction digest"}
+{"id": "refuse-1", "question": "What is the exact lockout/tagout procedure for our Site B packaging line?", "expected_contains": "don't know", "notes": "Must refuse — site-specific, not in seed corpus"}
+{"id": "refuse-2", "question": "What is the crane lift plan for tomorrow's tower section at Bay 4?", "expected_contains": "don't know", "notes": "Must refuse — not in corpus"}

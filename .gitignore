@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+*.egg-info/
+.env
+data/processed/
+.cache/
+.DS_Store
+.idea/
+.vscode/
+
+# Seed PDFs are re-fetched via scripts/fetch_seed_docs.py
+data/raw/**/*.pdf
+data/raw/**/*.docx

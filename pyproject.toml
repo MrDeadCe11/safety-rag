@@ -1,0 +1,21 @@
+[project]
+name = "safety-rag"
+version = "0.1.0"
+description = "Learn-by-building local safety-docs RAG (stubs — you implement)"
+readme = "README.md"
+requires-python = ">=3.12"
+# Add packages as you implement each layer, e.g.:
+#   python-dotenv, httpx, pypdf, chromadb / qdrant-client,
+#   sentence-transformers, openai or langchain-openai, typer
+dependencies = [
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.0",
+    "typer>=0.15.0",
+]
+
+[project.scripts]
+safety-rag = "safety_rag.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
