@@ -6,8 +6,8 @@ Goal: understand every layer by writing it. Stubs mark the seams; fill them in o
 
 ## Prerequisites
 
-- [ ] Qwen one-click running: `~/Projects/Qwen3.8-27B-16gb-NVIDIA-GPUs-one-click-install`
-- [ ] `.env` filled from `.env.example` (base URL, model id, paths)
+- [ ] Any **OpenAI-compatible** chat server reachable from this machine (`/v1/models` + `/v1/chat/completions`). Ollama, llama.cpp server, vLLM, LM Studio, Docker Model Runner, Omarchy Local AI, a one-click EXL kit, etc. — stack doesn’t matter.
+- [ ] `.env` filled from `.env.example`, **or** discovery enabled: leave `OPENAI_BASE_URL` / `LLM_MODEL` unset and let config find a live `/v1` (see IMPLEMENTATION.md §1–2).
 - [ ] Seed PDFs present under `data/raw/` (re-run `scripts/fetch_seed_docs.py` if needed)
 - [ ] Read [ARCHITECTURE.md](ARCHITECTURE.md), [CORPUS.md](CORPUS.md), [IMPLEMENTATION.md](IMPLEMENTATION.md)
 
@@ -15,11 +15,13 @@ Goal: understand every layer by writing it. Stubs mark the seams; fill them in o
 
 ### 1. Config
 Implement `load_settings()` in `config.py`.
-- Prove: print settings from a tiny script / `doctor` stub.
+- Env overrides first; else **scan a configurable host/port range** for OpenAI-compatible gateways; resolve model id from `/v1/models` when `LLM_MODEL` is unset/`auto`.
+- No vendor-specific paths or fixed recipe names in the default path.
+- Prove: print settings — base URL, how it was found (env vs scan), resolved model id.
 
 ### 2. LLM smoke test
 Implement `build_llm` / `chat()` in `llm.py`.
-- Prove: one completion against `:8888/v1` (“Reply with exactly: pong”).
+- Prove: one completion against the **resolved** gateway (“Reply with exactly: pong”), not a hard-coded port.
 
 ### 3. Embeddings
 Implement local embedder in `embeddings.py`.
@@ -52,7 +54,7 @@ Add ≥5 site-shaped docs under `data/raw/custom/` (see CORPUS.md). Re-ingest. A
 ## Done when
 
 - [ ] You can explain each step of ARCHITECTURE.md without notes
-- [ ] Grounded ask works against local Qwen
+- [ ] Grounded ask works against **whichever OpenAI-compatible model discovery (or `.env`) points at** — swap server/model without code changes
 - [ ] At least two refuse cases pass
 - [ ] Custom docs change answers in a way you can demonstrate
 

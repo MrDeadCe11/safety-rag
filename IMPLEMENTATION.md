@@ -16,7 +16,42 @@ Deps to add as you go (`uv add …`):
 
 ## 1. Config (`config.py`)
 
-**Idea:** one `Settings` object; everything else takes `settings`, not scattered `os.getenv`.
+**Idea:** one `Settings` object; everything else takes `settings`, not scattered `os.getenv`. Chat talks to **any OpenAI-compatible** server. Do not hard-code vendor, host OS, recipe names, or a single port.
+
+### Resolution order (chat)
+
+1. **Explicit env wins:** `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `LLM_MODEL` when set (and `LLM_MODEL` not `auto`).
+2. **Else discover** a live OpenAI-compatible base URL by scanning (below).
+3. **Model id:** if `LLM_MODEL` is unset / empty / `auto`, `GET {base}/models` (send Bearer if you have a key) and take a served id from the JSON — usually `data[0].id`. Some servers also list under `models[]`; accept either. Never invent a name that isn’t in that response.
+4. If discovery finds **zero** endpoints → fail with “set `OPENAI_BASE_URL` or start a local OpenAI-compatible server.” If **several** → fail or require disambiguation (`OPENAI_BASE_URL` / `OPENAI_PORT`); don’t silently pick.
+
+Embeddings stay local (`EMBEDDING_MODEL`); the chat server is **not** an embedder unless you deliberately point embed traffic there later.
+
+### Discover OpenAI-compatible gateways (port scan)
+
+Contract you’re probing: `GET http://{host}:{port}/v1/models` returns JSON with at least one model id. Optional `Authorization: Bearer {key}`.
+
+**Knobs (env, with sensible defaults — tune per machine, don’t bake one stack in):**
+
+| Env | Role | Example default |
+|---|---|---|
+| `OPENAI_HOST` | Host to probe | `127.0.0.1` |
+| `OPENAI_PORT` | Single port; skip range scan if set | (unset) |
+| `OPENAI_PORT_RANGE` | Inclusive range to scan | `11434,12434-12449,8080,8888` or similar — **you choose**; document in `.env.example` |
+| `OPENAI_API_KEY` | Bearer for probes + chat | `local` / empty / real secret |
+| `OPENAI_SCAN_TIMEOUT` | Per-port timeout | `1.0`–`2.0` seconds |
+
+**Algorithm:**
+
+1. Build the port list: `OPENAI_PORT` alone, else parse `OPENAI_PORT_RANGE` (support `N` and `A-B` tokens).
+2. For each port, request `http://{OPENAI_HOST}:{port}/v1/models` with a short timeout.
+   - **Hit:** HTTP 200 + parseable body with ≥1 model id (`data[].id` or equivalent).
+   - **Auth wall:** HTTP 401/403 → retry once with `OPENAI_API_KEY` if you hadn’t sent it; still failing → record as “needs key” (not a silent miss). If the user set a key and it’s wrong, surface that.
+   - **Miss:** connection refused, timeout, non-JSON, empty model list.
+3. Collect hits. One hit → `openai_base_url = http://{host}:{port}/v1`. Multiple → require explicit `OPENAI_BASE_URL` (print the candidates in the error / `doctor`).
+4. Resolve `llm_model` from that base’s `/v1/models` unless env fixed it.
+
+Keep the scanner **protocol-only**. No reads of `~/.local/state/...`, Docker inspect, or vendor config in the default path. Those can be optional helpers later; they must not be required for another machine or stack.
 
 ```python
 import os
@@ -30,10 +65,15 @@ def load_settings() -> Settings:
         value = Path(os.getenv(key, default))
         return value if value.is_absolute() else ROOT / value
 
+    # Pseudocode — implement resolution + scan above.
+    # base = OPENAI_BASE_URL or unique scan hit
+    # key  = OPENAI_API_KEY or ""
+    # model = LLM_MODEL if set and not "auto" else first id from GET {base}/models
+
     return Settings(
-        openai_base_url=os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:8888/v1"),
-        openai_api_key=os.getenv("OPENAI_API_KEY", "local"),
-        llm_model=os.getenv("LLM_MODEL", "qwen3.8-27b-exl3-2.0bpw"),
+        openai_base_url=...,  # http://127.0.0.1:<port>/v1
+        openai_api_key=...,
+        llm_model=...,        # id from /v1/models
         embedding_model=os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"),
         raw_docs_dir=path_from_env("RAW_DOCS_DIR", "data/raw"),
         chroma_dir=path_from_env("CHROMA_DIR", "data/processed/chroma"),
@@ -48,14 +88,16 @@ def load_settings() -> Settings:
 
 **Prove:**
 ```bash
+# any OpenAI-compatible server up; or set OPENAI_BASE_URL explicitly
 uv run python -c "from safety_rag.config import load_settings; print(load_settings())"
+# Expect a resolved …/v1 base and llm_model matching that server’s /v1/models
 ```
 
 ---
 
 ## 2. LLM ping (`llm.py`)
 
-**Idea:** talk to the one-click kit like any OpenAI-compatible server. No special Qwen SDK.
+**Idea:** any OpenAI-compatible `/v1/chat/completions` server. No vendor SDK — base URL + optional Bearer key + served model id from settings.
 
 ### Option A — `openai` SDK
 
@@ -103,14 +145,17 @@ def chat(settings: Settings, system: str, user: str) -> str:
 ```
 
 **Gotchas**
-- Base URL must include `/v1` (kit default: `http://127.0.0.1:8888/v1`).
-- `model` must match whatever `/v1/models` returns (check with `curl`).
-- Don’t run Unsloth and the Qwen kit on `:8888` at the same time.
+- Base URL must include `/v1` (scanner builds `http://host:port/v1`).
+- Some servers ignore the API key; some require it (401 without Bearer). Discovery should try with the configured key and report auth failures clearly — don’t assume “no key needed.”
+- `model` must be an id from that server’s `/v1/models`, not a folder name, recipe id, or Hugging Face repo path unless the server itself registers it that way.
+- Reasoning / “thinking” models may fill `reasoning` / `reasoning_content` before `content`. If pong is empty, raise `LLM_MAX_TOKENS` or treat non-empty reasoning fields as a successful smoke when `content` is blank.
+- Narrow `OPENAI_PORT_RANGE` on shared machines; a wide scan is convenience, not a security boundary.
+- Multiple stacks on one host → multiple hits; force `OPENAI_BASE_URL` or `OPENAI_PORT`.
 
 **Prove:**
 ```bash
-# kit up first
-curl -s http://127.0.0.1:8888/v1/models -H 'Authorization: Bearer local' | head
+# replace HOST/PORT/KEY with whatever your server uses; or rely on discovery
+curl -s "http://127.0.0.1:${PORT}/v1/models" -H "Authorization: Bearer ${OPENAI_API_KEY:-local}"
 uv run python -c "
 from safety_rag.config import load_settings
 from safety_rag.llm import chat
@@ -315,9 +360,9 @@ def ask_cmd(question: str, show_context: bool = False) -> None:
 ```
 
 `doctor` should:
-1. Print key settings
-2. `GET {base}/models` with the API key
-3. Print clear error if connection refused (“start the one-click kit”)
+1. Print resolved settings (base URL, model id, discovery vs env, embed model, paths, port range used)
+2. `GET {base}/models` (with key if set) — list served ids; confirm `settings.llm_model` is among them
+3. Clear errors: no hits → “set `OPENAI_BASE_URL` or start an OpenAI-compatible server”; multiple hits → list candidates; 401 → “API key required/wrong”; empty model list → “server up but no models loaded”
 
 ---
 
@@ -360,7 +405,11 @@ Same ingest path. Drop files in `data/raw/custom/`, rebuild, add questions that 
 
 | Symptom | Likely cause |
 |---|---|
-| `Connection refused` on ask | Qwen kit not running / wrong port |
+| `Connection refused` on ask | Nothing on that host/port; fix `OPENAI_BASE_URL` or start a server / widen scan range |
+| Multiple scan hits | Two stacks up — set `OPENAI_BASE_URL` or `OPENAI_PORT` |
+| `401` / invalid API key | Server requires Bearer; set `OPENAI_API_KEY` |
+| Wrong / unknown `model` | Stale hard-coded name; re-query `/v1/models` after switching models |
+| Empty `content`, non-empty reasoning | Reasoning model burned `max_tokens` on thinking — raise limit or read reasoning fields |
 | Empty retrieve | Forgot ingest, or wiped store, or path wrong |
 | Retrieve unrelated docs | Different embed model than ingest; too-large chunks; bad query |
 | LLM invents Site B LOTO | Prompt too weak / no score gate |
