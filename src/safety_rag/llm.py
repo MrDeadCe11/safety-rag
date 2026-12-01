@@ -24,4 +24,5 @@ def chat(settings: Settings, system: str, user: str) -> str:
             {"role": "user", "content": user},
         ],
     )
+    print("response: ", resp)
     return (resp.choices[0].message.content or "").strip()

@@ -59,4 +59,6 @@ def load_settings() -> Settings:
         llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "512")),
     )
 
+    print("settings loaded: ", settings)
+
     return settings
