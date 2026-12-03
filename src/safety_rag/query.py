@@ -10,16 +10,20 @@ from the corpus (see evals/questions.jsonl refuse-* entries).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from safety_rag.config import Settings
 from safety_rag.embeddings import LocalEmbeddings
+from safety_rag.ingest import corpus_coverage, format_coverage
 import re
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings
+
+from safety_rag.llm import chat
 
 
 SYSTEM_PROMPT = (Path(__file__).parent / "systemprompt.md").read_text(encoding="utf-8").strip()
@@ -33,6 +37,18 @@ class Answer:
 
 # 1910.147 and 50-00-0. Add an equipment-tag pattern when a site doc has one.
 IDENTIFIERS = re.compile(r"\b\d{3,4}\.\d{1,4}\b|\b\d{2,7}-\d{2}-\d\b")
+
+# Questions about the index itself, not about a document in it.
+CORPUS_STATUS = re.compile(
+    r"how much.{0,40}(corpus|ingested|index)"
+    r"|haven'?t been ingested"
+    r"|have not been ingested"
+    r"|not been ingested"
+    r"|not ingested"
+    r"|missing from the (index|corpus)"
+    r"|files that have(n'?t| not) been",
+    re.IGNORECASE,
+)
 
 def get_collection(settings: Settings) -> chromadb.Collection:
     client = chromadb.PersistentClient(path=str(settings.chroma_dir), settings=(ChromaSettings(anonymized_telemetry=False)))
@@ -72,9 +88,31 @@ def format_context(hits: list[dict]) -> str:
         blocks.append(f"[{i}] source={src}{page_s}\n{h['text']}")
     return "\n\n".join(blocks)
 
-def ask(settings: Settings, question: str) -> Answer:
+def ask(
+    settings: Settings,
+    question: str,
+    on_status: Callable[[str], None] | None = None,
+) -> Answer:
+    def status(text: str) -> None:
+        if on_status is not None:
+            on_status(text)
+
+    if CORPUS_STATUS.search(question):
+        status("Checking the index…")
+        coverage = corpus_coverage(
+            settings.raw_docs_dir,
+            settings.chroma_dir,
+            settings.collection_name,
+        )
+        return Answer(
+            question=question,
+            answer=format_coverage(coverage),
+            contexts=[],
+        )
+
+    status("Searching the corpus…")
     hits = retrieve(settings, question)
-    # optional: if best distance is terrible, refuse without calling the LLM
+    status(f"Found {len(hits)} passages. Writing an answer…")
     context = format_context(hits)
     user = f"Context:\n{context}\n\nQuestion: {question}\n\nAnswer from context only:"
     text = chat(settings, SYSTEM_PROMPT, user)

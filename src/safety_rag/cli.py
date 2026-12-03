@@ -37,6 +37,14 @@ def retrieve_cmd(
     raise NotImplementedError("Wire retrieve — docs/PLAN.md steps 5 / 7")
 
 
+@app.command("gui")
+def gui_cmd() -> None:
+    """Open the chat window."""
+    from safety_rag.gui import main
+
+    main()
+
+
 @app.command("ask")
 def ask_cmd(
     question: str = typer.Argument(...),

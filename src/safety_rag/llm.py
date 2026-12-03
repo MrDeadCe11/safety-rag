@@ -13,6 +13,29 @@ from safety_rag.config import Settings
 from openai import OpenAI
 
 
+def message_text(message: object) -> tuple[str, str]:
+    """Visible answer, then the reasoning trace some local models return beside it."""
+    content = (getattr(message, "content", None) or "").strip()
+    reasoning = getattr(message, "reasoning_content", None)
+    if not reasoning:
+        extra = getattr(message, "model_extra", None) or {}
+        reasoning = extra.get("reasoning_content") or extra.get("reasoning")
+    return content, (reasoning or "").strip()
+
+
+def visible_reply(message: object, finish_reason: str | None) -> str:
+    content, reasoning = message_text(message)
+    if content:
+        return content
+    if reasoning and finish_reason == "length":
+        return f"Stopped at the token limit.\n\n{reasoning}"
+    if reasoning:
+        return reasoning
+    if finish_reason == "length":
+        return "The model hit the token limit before it wrote an answer."
+    return ""
+
+
 def chat(settings: Settings, system: str, user: str) -> str:
     client = OpenAI(base_url=settings.openai_base_url, api_key=settings.openai_api_key)
     resp = client.chat.completions.create(
@@ -25,4 +48,5 @@ def chat(settings: Settings, system: str, user: str) -> str:
         ],
     )
     print("response: ", resp)
-    return (resp.choices[0].message.content or "").strip()
+    choice = resp.choices[0]
+    return visible_reply(choice.message, choice.finish_reason)

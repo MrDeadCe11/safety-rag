@@ -13,6 +13,7 @@ Prove: chunk count > 0 and store exists on disk (docs/PLAN.md step 4).
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import chromadb
@@ -39,6 +40,81 @@ def corpus_files(
             raise FileNotFoundError(raw)
         files.append(match)
     return files
+
+
+@dataclass(frozen=True)
+class CorpusCoverage:
+    corpus: list[Path]
+    ingested: list[Path]
+    missing: list[Path]
+    extra: list[Path]
+
+
+def corpus_coverage(
+    raw_docs_dir: Path,
+    chroma_dir: Path,
+    collection_name: str,
+) -> CorpusCoverage:
+    """PDFs on disk compared with `source` paths stored in the collection."""
+    corpus = sorted(path.resolve() for path in corpus_files(raw_docs_dir))
+    stored = _stored_sources(chroma_dir, collection_name)
+    corpus_set = set(corpus)
+    ingested = sorted(corpus_set & stored)
+    return CorpusCoverage(
+        corpus=corpus,
+        ingested=ingested,
+        missing=sorted(corpus_set - stored),
+        extra=sorted(stored - corpus_set),
+    )
+
+
+def format_coverage(coverage: CorpusCoverage) -> str:
+    lines = [
+        f"{len(coverage.ingested)} of {len(coverage.corpus)} corpus PDFs are in the index."
+    ]
+    if coverage.missing:
+        lines.append(f"{len(coverage.missing)} have not been ingested.")
+    else:
+        lines.append("Every corpus PDF has at least one stored chunk.")
+    if coverage.ingested:
+        lines.append("Ingested:")
+        lines.extend(f"- {_display_path(path)}" for path in coverage.ingested)
+    if coverage.missing and len(coverage.missing) <= 12:
+        lines.append("Not ingested:")
+        lines.extend(f"- {_display_path(path)}" for path in coverage.missing)
+    if coverage.extra:
+        lines.append("Indexed paths no longer in the corpus:")
+        lines.extend(f"- {_display_path(path)}" for path in coverage.extra)
+    return "\n".join(lines)
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(Path(__file__).resolve().parents[2]))
+    except ValueError:
+        return str(path)
+
+
+def _stored_sources(chroma_dir: Path, collection_name: str) -> set[Path]:
+    if not chroma_dir.exists():
+        return set()
+    client = chromadb.PersistentClient(
+        path=str(chroma_dir),
+        settings=ChromaSettings(anonymized_telemetry=False),
+    )
+    try:
+        collection = client.get_collection(collection_name, embedding_function=None)
+    except Exception:
+        return set()
+    root = Path(__file__).resolve().parents[2]
+    sources: set[Path] = set()
+    for meta in collection.get(include=["metadatas"])["metadatas"]:
+        raw = (meta or {}).get("source")
+        if not raw:
+            continue
+        path = Path(raw)
+        sources.add(path.resolve() if path.is_absolute() else (root / path).resolve())
+    return sources
 
 
 def read_pdf(path: Path) -> list[dict]:
