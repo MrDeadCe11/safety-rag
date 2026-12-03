@@ -14,7 +14,7 @@ import httpx
 from pydantic_core import Some
 import yaml
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, OpenAI
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -33,18 +33,23 @@ class Settings:
     chunk_overlap: int
     llm_temperature: float
     llm_max_tokens: int
+    allow_external_calls: bool
 
 
 def find_reachable_openai_base_url() -> str:
-    """ Scan all ports for a running openai server """
+    """Scan local ports for an OpenAI-compatible server."""
     for port in range(10000, 65535):
         url = f"http://127.0.0.1:{port}/v1"
+        client = OpenAI(base_url=url, api_key="local", timeout=0.5, max_retries=0)
         try:
-            response = httpx.get(url)
+            client.models.list()
             return url
-        except httpx.RequestError as e:
+        except APIStatusError:
+            # Any HTTP response means something is listening on this port.
+            return url
+        except APIConnectionError:
             continue
-    raise Exception("No reachable openai server found")
+    raise RuntimeError("No reachable OpenAI server found")
 
 def ping_openai_base_url(openai_base_url: str) -> bool:
     """ Ping openai_base_url to check if it is reachable """
@@ -132,6 +137,12 @@ def load_settings() -> Settings:
     chunk_overlap = int(os.getenv("CHUNK_OVERLAP", "120"))
     llm_temperature = float(os.getenv("LLM_TEMPERATURE", "0.1"))
     llm_max_tokens = int(os.getenv("LLM_MAX_TOKENS", "512"))
+    allow_external_calls = os.getenv("ALLOW_EXTERNAL_CALLS", "true").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
     settings = Settings(
         openai_base_url=openai_base_url,
@@ -146,6 +157,7 @@ def load_settings() -> Settings:
         chunk_overlap=chunk_overlap,
         llm_temperature=llm_temperature,
         llm_max_tokens=llm_max_tokens,
+        allow_external_calls=allow_external_calls,
     )
 
     print("settings loaded: ", settings)

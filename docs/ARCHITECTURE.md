@@ -17,13 +17,13 @@ data/raw/**/*.pdf
  question
         │
         ▼
-   [4] retrieve top-k        ← query.py
+   [4] vector top-k + exact token   ← query.py  (one call, no LLM)
         │
         ▼
    [5] prompt + cite         ← query.py
         │
         ▼
-   [6] chat LLM              ← llm.py  → Qwen one-click :8888/v1
+   [6] chat LLM              ← llm.py
         │
         ▼
      answer (+ sources)
@@ -34,7 +34,7 @@ data/raw/**/*.pdf
 | Module | Job | You decide |
 |---|---|---|
 | `config.py` | Load settings from `.env` | Required keys, defaults |
-| `embeddings.py` | Turn text → vectors on-box | Which model; batching |
+| `embeddings.py` | Turn text → vectors on-box | Model is pinned from [EMBEDDINGS.md](EMBEDDINGS.md); batch size and device follow the machine |
 | `llm.py` | Call OpenAI-compatible chat API | Model id, timeouts, max tokens |
 | `ingest.py` | Load files → chunk → embed → persist | Chunk size/overlap; PDF library; store |
 | `query.py` | Retrieve → build prompt → answer | Prompt; refuse policy; citation format |

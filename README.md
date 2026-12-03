@@ -2,8 +2,8 @@
 
 Local air-gappable RAG over workplace safety docs. **Implementation is yours.**
 
-This repo is a **plan + stubs + corpus**. Fill in `src/safety_rag/` following [PLAN.md](PLAN.md).  
-Snippets & gotchas: [IMPLEMENTATION.md](IMPLEMENTATION.md). Design: [ARCHITECTURE.md](ARCHITECTURE.md). Corpus: [CORPUS.md](CORPUS.md).
+This repo is a **plan + stubs + corpus**. Fill in `src/safety_rag/` following [docs/PLAN.md](docs/PLAN.md).  
+Snippets & gotchas: [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md). Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Corpus: [docs/CORPUS.md](docs/CORPUS.md). Embeddings: [docs/EMBEDDINGS.md](docs/EMBEDDINGS.md).
 
 ## What’s already here
 
@@ -30,5 +30,5 @@ cp .env.example .env
 
 ## Build order
 
-See [PLAN.md](PLAN.md) + [IMPLEMENTATION.md](IMPLEMENTATION.md).  
+See [docs/PLAN.md](docs/PLAN.md) + [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).  
 Short version: config → LLM ping → embeddings → ingest → retrieve → ask → CLI → evals → custom docs.

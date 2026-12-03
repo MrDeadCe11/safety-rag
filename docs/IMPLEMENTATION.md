@@ -167,7 +167,7 @@ print(chat(load_settings(), 'You are terse.', 'Reply with exactly: pong'))
 
 ## 3. Embeddings (`embeddings.py`)
 
-**Idea:** chat model ≠ embedder. Use a small local sentence model. Normalize vectors so cosine ≈ dot product.
+**Idea:** the chat model is not the embedder. Load a local sentence model, normalize vectors so cosine is the dot product, and put that model's document prefix and query instruction in the two methods below. Which model goes with which corpus: [EMBEDDINGS.md](EMBEDDINGS.md). The three-string proof can use MiniLM. An index you keep uses the model that table assigns to the corpus you intend to store.
 
 ```python
 from sentence_transformers import SentenceTransformer
@@ -279,28 +279,50 @@ collection.add(
 
 ## 5. Retrieve (`query.py`)
 
-**Idea:** embed the question with the **same** model/settings as ingest, then ask the store for nearest neighbors.
+**Idea:** one function, no LLM. Vector search for paraphrase, plus an exact-token fetch when the question names an identifier. Merge by chunk id. Open the existing collection; do not wipe it. See [PLAN.md](PLAN.md) step 5.
 
 ```python
+import re
+
+from safety_rag.embeddings import LocalEmbeddings
+
+# 1910.147 and 50-00-0. Add an equipment-tag pattern when a site doc has one.
+IDENTIFIERS = re.compile(r"\b\d{3,4}\.\d{1,4}\b|\b\d{2,7}-\d{2}-\d\b")
+
 def retrieve(settings: Settings, question: str) -> list[dict]:
-    emb = LocalEmbeddings(settings.embedding_model)
-    collection = get_collection(settings)  # open existing; don't wipe
+    emb = LocalEmbeddings(settings)
+    collection = get_collection(settings)  # existing store; embedding_function=None
     qvec = emb.embed_query(question)
     result = collection.query(query_embeddings=[qvec], n_results=settings.top_k)
-    # result["documents"][0], result["metadatas"][0], result["distances"][0]
     hits = []
-    for doc, meta, dist in zip(
+    seen = set()
+    for doc, meta, dist, cid in zip(
         result["documents"][0],
         result["metadatas"][0],
         result["distances"][0],
+        result["ids"][0],
     ):
-        hits.append({"text": doc, "metadata": meta, "distance": dist})
+        seen.add(cid)
+        hits.append({"id": cid, "text": doc, "metadata": meta, "distance": dist})
+    for token in IDENTIFIERS.findall(question):
+        found = collection.get(where_document={"$contains": token}, include=["documents", "metadatas"])
+        for cid, doc, meta in zip(found["ids"], found["documents"], found["metadatas"]):
+            if cid in seen:
+                continue
+            seen.add(cid)
+            hits.append({"id": cid, "text": doc, "metadata": meta, "distance": None})
     return hits
 ```
 
-**Prove by eye:**  
-`What is lockout/tagout?` → sources containing `osha3120`.  
-If not, check: same embedding model? rebuilt after code change? query embedding normalized like docs?
+Exact-token hits are appended. They do not replace a closer paraphrase hit. No second query, and no call to the chat model.
+
+**Prove by eye:**
+
+- `What is lockout/tagout?` → sources containing `osha3120`.
+- A question that quotes an identifier stored in that PDF (`1910.147` if the page text has it) → the chunk that contains the token, even when the rest of the wording is unrelated.
+- If the hit is the whole page, fix `chunk_page` to `chunk_size` / `chunk_overlap` and re-ingest before calling this done.
+
+If the vector proof fails, check: same embedding model as ingest? query normalized like the stored vectors? collection opened with `embedding_function=None`?
 
 ---
 

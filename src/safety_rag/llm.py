@@ -3,7 +3,7 @@
 Target: OPENAI_BASE_URL=http://127.0.0.1:8888/v1  key=local
 Model id comes from Settings.llm_model (see one-click MODEL_ID).
 
-Prove with a one-line ping (PLAN.md step 2) before wiring RAG.
+Prove with a one-line ping (docs/PLAN.md step 2) before wiring RAG.
 """
 
 from __future__ import annotations
