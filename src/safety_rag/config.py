@@ -29,6 +29,7 @@ class Settings:
     chroma_dir: Path  # or rename to vector_store_dir if you pick another store
     collection_name: str
     top_k: int
+    min_cosine: float
     chunk_size: int
     chunk_overlap: int
     llm_temperature: float
@@ -154,7 +155,8 @@ def load_settings() -> Settings:
     raw_docs_dir = path_from_env("RAW_DOCS_DIR", "data/raw")
     chroma_dir = path_from_env("CHROMA_DIR", "data/processed/chroma")
     collection_name = os.getenv("COLLECTION_NAME", "safety_docs")
-    top_k = int(os.getenv("TOP_K", "5"))
+    top_k = int(os.getenv("TOP_K", "10"))
+    min_cosine = float(os.getenv("MIN_COSINE", "0.2"))
     chunk_size = int(os.getenv("CHUNK_SIZE", "800"))
     chunk_overlap = int(os.getenv("CHUNK_OVERLAP", "120"))
     llm_temperature = float(os.getenv("LLM_TEMPERATURE", "0.1"))
@@ -175,6 +177,7 @@ def load_settings() -> Settings:
         chroma_dir=chroma_dir,
         collection_name=collection_name,
         top_k=top_k,
+        min_cosine=min_cosine,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
         llm_temperature=llm_temperature,
