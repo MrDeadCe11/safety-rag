@@ -12,6 +12,9 @@ Prove: chunk count > 0 and store exists on disk (docs/PLAN.md step 4).
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,6 +91,49 @@ def format_coverage(coverage: CorpusCoverage) -> str:
     return "\n".join(lines)
 
 
+def pack_blocks(blocks: list[str], size: int, overlap: int) -> list[str]:
+    """Join blank-line blocks up to `size` characters, repeating `overlap` at each boundary."""
+    if not blocks:
+        return []
+    if size <= 0:
+        return ["\n\n".join(blocks)]
+    overlap = max(0, min(overlap, size - 1)) if size > 1 else 0
+    chunks: list[str] = []
+    start = 0
+    while start < len(blocks):
+        chosen: list[str] = []
+        length = 0
+        end = start
+        while end < len(blocks):
+            extra = len(blocks[end]) + (2 if chosen else 0)
+            if chosen and length + extra > size:
+                break
+            chosen.append(blocks[end])
+            length += extra
+            end += 1
+        if not chosen:
+            chosen = [blocks[start]]
+            end = start + 1
+        chunks.append("\n\n".join(chosen))
+        if end >= len(blocks):
+            break
+        back = end
+        tail = 0
+        while back > start + 1 and tail < overlap:
+            back -= 1
+            tail += len(blocks[back]) + 2
+        start = back if back > start else start + 1
+    return chunks
+
+
+def missing_lines(content: str, chunks: list[str]) -> list[str]:
+    """Non-empty page lines that no chunk carries in full."""
+    have: set[str] = set()
+    for chunk in chunks:
+        have.update(line.strip() for line in chunk.splitlines() if line.strip())
+    return [line.strip() for line in content.splitlines() if line.strip() and line.strip() not in have]
+
+
 def _display_path(path: Path) -> str:
     try:
         return str(path.relative_to(Path(__file__).resolve().parents[2]))
@@ -117,21 +163,72 @@ def _stored_sources(chroma_dir: Path, collection_name: str) -> set[Path]:
     return sources
 
 
+def _ocr_tools_available() -> bool:
+    return shutil.which("pdftoppm") is not None and shutil.which("tesseract") is not None
+
+
+def _ocr_page(path: Path, page_number: int) -> str:
+    """Rasterize one 1-based page and read it with Tesseract."""
+    with tempfile.TemporaryDirectory() as tmp:
+        prefix = str(Path(tmp) / "page")
+        subprocess.run(
+            [
+                "pdftoppm",
+                "-f",
+                str(page_number),
+                "-l",
+                str(page_number),
+                "-png",
+                "-r",
+                "200",
+                str(path),
+                prefix,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        images = sorted(Path(tmp).glob("page*.png"))
+        if not images:
+            return ""
+        result = subprocess.run(
+            ["tesseract", str(images[0]), "stdout", "-l", "eng"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout
+
+
 def read_pdf(path: Path) -> list[dict]:
     """Pages from one PDF. Swap this function to change the PDF library.
 
     Each page is ``{"path", "page_number", "content"}``. ``page_number`` is 1-based.
-    Empty pages are omitted.
+    Empty pages are omitted. A page with no embedded text is read with Tesseract
+    when ``pdftoppm`` and ``tesseract`` are on ``PATH``.
     """
     reader = PdfReader(str(path))
     pages = []
+    ocr_available = _ocr_tools_available()
+    warned = False
     for index, page in enumerate(reader.pages):
         text = page.extract_text() or ""
+        page_number = index + 1
+        if not text.strip():
+            if not ocr_available:
+                if not warned:
+                    print(f"skip ocr {path}: pdftoppm or tesseract not installed")
+                    warned = True
+                continue
+            try:
+                text = _ocr_page(path, page_number)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"skip ocr {path} page {page_number}: {exc}")
+                continue
         if not text.strip():
             continue
         pages.append({
             "path": str(path),
-            "page_number": index + 1,
+            "page_number": page_number,
             "content": text,
         })
     return pages
@@ -175,18 +272,48 @@ class Ingestor:
                 continue
         return documents
 
-    def chunk_page(self, page: dict) -> list[dict]:
-        chunks = []
-        for chunk in page["content"].split("\n\n"):
-            text = chunk.strip()
-            if not text:
-                continue
-            chunks.append({
+    def chunk_page(self, page: dict) -> list[dict] | None:
+        """Pack the page into windows. None means a line never landed in a chunk."""
+        content = page["content"]
+        blocks = [block.strip() for block in content.split("\n\n") if block.strip()]
+        texts = pack_blocks(blocks, self.settings.chunk_size, self.settings.chunk_overlap)
+        missing = missing_lines(content, texts)
+        if missing:
+            label = _display_path(Path(page["path"]))
+            print(
+                f"skip {label} page {page['page_number']}: "
+                f"{len(missing)} lines missing from chunks"
+            )
+            for line in missing[:8]:
+                print(f"  {line}")
+            return None
+        return [
+            {
                 "path": page["path"],
                 "page_number": page["page_number"],
                 "chunk": text,
-            })
-        return chunks
+            }
+            for text in texts
+        ]
+
+    def _drop_stored(self, source: str) -> None:
+        """Remove chunks already stored for this file, relative or absolute path."""
+        if self.collection is None:
+            return
+        root = Path(__file__).resolve().parents[2]
+        path = Path(source)
+        keys = {str(path)}
+        try:
+            keys.add(str(path.resolve().relative_to(root)))
+        except ValueError:
+            pass
+        if not path.is_absolute():
+            keys.add(str((root / path).resolve()))
+        for key in keys:
+            try:
+                self.collection.delete(where={"source": key})
+            except Exception:
+                continue
     def upsert(self, chunks: list[dict]) -> int:
         if not chunks or self.collection is None:
             return 0
@@ -204,11 +331,34 @@ class Ingestor:
             embeddings=vectors,
         )
         return len(chunks)
-    def run(self, rebuild: bool = False) -> int:
+    def run(
+        self,
+        rebuild: bool = False,
+        on_status: Callable[[str], None] | None = None,
+    ) -> int:
+        files = corpus_files(self.settings.raw_docs_dir, self.paths)
         self._open_collection(rebuild)
         written = 0
-        for document in self.load_documents():
-            written += self.upsert(self.chunk_page(document))
+        for index, file in enumerate(files, 1):
+            if on_status is not None:
+                on_status(f"Ingesting {index} of {len(files)}: {file.name}")
+            try:
+                pages = self.reader(file)
+            except Exception as exc:
+                print(f"skip {file}: {exc}")
+                continue
+            packaged: list[list[dict]] = []
+            for page in pages:
+                chunks = self.chunk_page(page)
+                if chunks is None:
+                    packaged = []
+                    break
+                packaged.append(chunks)
+            if not packaged:
+                continue
+            self._drop_stored(pages[0]["path"])
+            for chunks in packaged:
+                written += self.upsert(chunks)
         return written
 
 
@@ -217,6 +367,7 @@ def ingest(
     rebuild: bool = False,
     paths: Sequence[str | Path] | None = None,
     reader: Callable[[Path], list[dict]] = read_pdf,
+    on_status: Callable[[str], None] | None = None,
 ) -> int:
     """Index documents. Return number of chunks written.
 
@@ -224,4 +375,4 @@ def ingest(
     `paths` limits the run to those files. An empty list indexes `settings.raw_docs_dir`.
     `reader` turns one file into pages. The default is `read_pdf`.
     """
-    return Ingestor(settings, paths, reader).run(rebuild)
+    return Ingestor(settings, paths, reader).run(rebuild, on_status=on_status)

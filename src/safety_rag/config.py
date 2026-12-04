@@ -33,7 +33,9 @@ class Settings:
     chunk_overlap: int
     llm_temperature: float
     llm_max_tokens: int
+    llm_thinking_budget: int | None
     allow_external_calls: bool
+    embedding_refresh: bool
 
 
 def find_reachable_openai_base_url() -> str:
@@ -98,6 +100,26 @@ def fetch_served_model_id(openai_base_url: str, api_key: str) -> str:
         raise RuntimeError(f"No model id at {models_url(openai_base_url)}")
     return str(model_id)
 
+def load_thinking_budgets(path: Path | None = None) -> dict[str, int]:
+    """Model id to reasoning-token cap. `-1` means that model is uncapped."""
+    path = path or ROOT / "config" / "thinking_budgets.yaml"
+    if not path.is_file():
+        return {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path} must be a model id mapped to a token budget")
+    return {str(model): int(budget) for model, budget in raw.items()}
+
+
+def thinking_budget_for(model: str, budgets: dict[str, int] | None = None) -> int | None:
+    """Cap for `model`, or None when this model has no cap."""
+    table = load_thinking_budgets() if budgets is None else budgets
+    budget = table.get(model)
+    if budget is None or budget < 0:
+        return None
+    return budget
+
+
 def load_settings() -> Settings:
     """Load and return Settings from `.env` + defaults.
 
@@ -137,12 +159,12 @@ def load_settings() -> Settings:
     chunk_overlap = int(os.getenv("CHUNK_OVERLAP", "120"))
     llm_temperature = float(os.getenv("LLM_TEMPERATURE", "0.1"))
     llm_max_tokens = int(os.getenv("LLM_MAX_TOKENS", "512"))
-    allow_external_calls = os.getenv("ALLOW_EXTERNAL_CALLS", "true").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    llm_thinking_budget = thinking_budget_for(llm_model)
+    def env_flag(key: str, default: str) -> bool:
+        return os.getenv(key, default).strip().lower() in {"1", "true", "yes", "on"}
+
+    allow_external_calls = env_flag("ALLOW_EXTERNAL_CALLS", "true")
+    embedding_refresh = env_flag("EMBEDDING_REFRESH", "false")
 
     settings = Settings(
         openai_base_url=openai_base_url,
@@ -157,7 +179,9 @@ def load_settings() -> Settings:
         chunk_overlap=chunk_overlap,
         llm_temperature=llm_temperature,
         llm_max_tokens=llm_max_tokens,
+        llm_thinking_budget=llm_thinking_budget,
         allow_external_calls=allow_external_calls,
+        embedding_refresh=embedding_refresh,
     )
 
     print("settings loaded: ", settings)

@@ -13,17 +13,42 @@ from sentence_transformers import SentenceTransformer
 from safety_rag.config import Settings, load_settings
 
 
+def _hub_offline(offline: bool) -> None:
+    if offline:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        return
+    os.environ.pop("HF_HUB_OFFLINE", None)
+    os.environ.pop("TRANSFORMERS_OFFLINE", None)
+
+
+def load_embedding_model(name: str, *, allow_download: bool, refresh: bool) -> SentenceTransformer:
+    """Load `name` from the Hugging Face cache. Download only on a miss, or when `refresh` is set."""
+    if not refresh:
+        _hub_offline(True)
+        try:
+            return SentenceTransformer(name, local_files_only=True)
+        except OSError:
+            if not allow_download:
+                raise RuntimeError(
+                    f"{name} is not in the local Hugging Face cache. "
+                    "Set ALLOW_EXTERNAL_CALLS=true and load it once, "
+                    "or set EMBEDDING_REFRESH=true to download it now."
+                ) from None
+    _hub_offline(False)
+    model = SentenceTransformer(name, local_files_only=False)
+    _hub_offline(True)
+    return model
+
+
 class LocalEmbeddings:
     def __init__(self, settings: Settings) -> None:
         self.model_name = settings.embedding_model
-        local_only = not settings.allow_external_calls
-        if local_only:
-            os.environ["HF_HUB_OFFLINE"] = "1"
-            os.environ["TRANSFORMERS_OFFLINE"] = "1"
-        else:
-            os.environ.pop("HF_HUB_OFFLINE", None)
-            os.environ.pop("TRANSFORMERS_OFFLINE", None)
-        self.model = SentenceTransformer(self.model_name, local_files_only=local_only)
+        self.model = load_embedding_model(
+            self.model_name,
+            allow_download=settings.allow_external_calls,
+            refresh=settings.embedding_refresh,
+        )
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         vectors = self.model.encode(texts, normalize_embeddings=True)

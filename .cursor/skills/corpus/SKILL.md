@@ -4,7 +4,7 @@ description: >-
   Check which safety-rag corpus files are not in the Chroma index, and rebuild
   or ingest the corpus. Use when the user says "rebuild the corpus", "re-ingest",
   "do we have any files that haven't been ingested", "what's missing from the
-  index", or asks to ingest data/raw.
+  index", "ingest the whole corpus", or asks to ingest data/raw.
 ---
 
 # Corpus ingest
@@ -23,9 +23,21 @@ uv run python .cursor/skills/corpus/scripts/corpus_status.py
 
 `missing 0` means every corpus PDF has at least one stored chunk. Say that, and mention `extra_file` lines if any indexed path is no longer in `data/raw`.
 
+## Ingest the whole corpus
+
+When the user says to ingest the whole corpus, index every PDF. Do not delete the collection. An empty `paths` list is the whole corpus. Do not pass a single file.
+
+```bash
+uv run python -c "
+from safety_rag.config import load_settings
+from safety_rag.ingest import ingest
+print('chunks', ingest(load_settings()))
+"
+```
+
 ## Rebuild the corpus
 
-When the user says to rebuild, re-ingest, or ingest the whole corpus, run this from the repo root. `rebuild=True` deletes the collection first, then embeds every PDF again. An empty `paths` list is the whole corpus. Do not pass a single file.
+When the user says to rebuild or re-ingest, run this from the repo root. `rebuild=True` deletes the collection first, then embeds every PDF again.
 
 ```bash
 uv run python -c "

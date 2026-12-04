@@ -1,0 +1,4 @@
+# Token cap for the reasoning trace, keyed by the served model id.
+# A missing model, or -1, sends no cap.
+LFM2.5-2.6B-GGUF: 64
+qwen3.8-27b-exl3-2.0bpw: -1

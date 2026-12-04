@@ -13,14 +13,21 @@ from safety_rag.config import Settings
 from openai import OpenAI
 
 
+def _as_text(value: object) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
 def message_text(message: object) -> tuple[str, str]:
     """Visible answer, then the reasoning trace some local models return beside it."""
-    content = (getattr(message, "content", None) or "").strip()
+    content = getattr(message, "content", None)
     reasoning = getattr(message, "reasoning_content", None)
-    if not reasoning:
-        extra = getattr(message, "model_extra", None) or {}
-        reasoning = extra.get("reasoning_content") or extra.get("reasoning")
-    return content, (reasoning or "").strip()
+    if not isinstance(reasoning, str) or not reasoning.strip():
+        extra = getattr(message, "model_extra", None)
+        if isinstance(extra, dict):
+            reasoning = extra.get("reasoning_content") or extra.get("reasoning")
+    return _as_text(content), _as_text(reasoning)
 
 
 def visible_reply(message: object, finish_reason: str | None) -> str:
@@ -38,6 +45,9 @@ def visible_reply(message: object, finish_reason: str | None) -> str:
 
 def chat(settings: Settings, system: str, user: str) -> str:
     client = OpenAI(base_url=settings.openai_base_url, api_key=settings.openai_api_key)
+    extra: dict[str, object] = {}
+    if settings.llm_thinking_budget is not None:
+        extra["thinking_budget_tokens"] = settings.llm_thinking_budget
     resp = client.chat.completions.create(
         model=settings.llm_model,
         temperature=settings.llm_temperature,
@@ -46,6 +56,7 @@ def chat(settings: Settings, system: str, user: str) -> str:
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
+        extra_body=extra or None,
     )
     print("response: ", resp)
     choice = resp.choices[0]

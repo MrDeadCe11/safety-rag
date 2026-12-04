@@ -28,6 +28,14 @@ cp .env.example .env
 # uv run safety-rag ask "What is lockout/tagout?"
 ```
 
+## Chat window
+
+```bash
+uv run safety-rag gui
+uv run python -m safety_rag
+uv run python gui.py
+```
+
 ## Build order
 
 See [docs/PLAN.md](docs/PLAN.md) + [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).  

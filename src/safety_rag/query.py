@@ -17,7 +17,7 @@ from typing import Any
 
 from safety_rag.config import Settings
 from safety_rag.embeddings import LocalEmbeddings
-from safety_rag.ingest import corpus_coverage, format_coverage
+from safety_rag.ingest import corpus_coverage, format_coverage, ingest
 import re
 
 import chromadb
@@ -37,6 +37,17 @@ class Answer:
 
 # 1910.147 and 50-00-0. Add an equipment-tag pattern when a site doc has one.
 IDENTIFIERS = re.compile(r"\b\d{3,4}\.\d{1,4}\b|\b\d{2,7}-\d{2}-\d\b")
+
+# Commands to index files. These never go to the chat model.
+CORPUS_INGEST = re.compile(
+    r"^(?:please\s+)?(?:can you\s+)?"
+    r"(?:ingest|re-?ingest|rebuild|reindex)"
+    r"(?:\s+the)?(?:\s+(?:whole|missing|remaining|new))?"
+    r"(?:\s+(?:corpus|index|files|everything|all))?"
+    r"\s*\.?$",
+    re.IGNORECASE,
+)
+CORPUS_REBUILD = re.compile(r"\b(?:rebuild|re-?ingest|reindex)\b", re.IGNORECASE)
 
 # Questions about the index itself, not about a document in it.
 CORPUS_STATUS = re.compile(
@@ -67,22 +78,24 @@ def retrieve(settings: Settings, question: str) -> list[dict]:
         result["distances"][0],
         result["ids"][0],
     ):
+        if not doc:
+            continue
         seen.add(cid)
-        hits.append({"id": cid, "text": doc, "metadata": meta, "distance": dist})
+        hits.append({"id": cid, "text": doc, "metadata": meta or {}, "distance": dist})
     for token in IDENTIFIERS.findall(question):
         found = collection.get(where_document={"$contains": token}, include=["documents", "metadatas"])
-        for cid, doc, meta in zip(found["ids"], found["documents"], found["metadatas"]):
-            if cid in seen:
+        for cid, doc, meta in zip(found["ids"], found["documents"] or [], found["metadatas"] or []):
+            if cid in seen or not doc:
                 continue
             seen.add(cid)
-            hits.append({"id": cid, "text": doc, "metadata": meta, "distance": None})
+            hits.append({"id": cid, "text": doc, "metadata": meta or {}, "distance": None})
     return hits
 
 def format_context(hits: list[dict]) -> str:
     blocks = []
     for i, h in enumerate(hits, 1):
-        meta = h["metadata"]
-        src = Path(meta.get("source", "?")).name
+        meta = h.get("metadata") or {}
+        src = Path(str(meta.get("source") or "?")).name
         page = meta.get("page")
         page_s = f" p.{int(page) + 1}" if page is not None else ""
         blocks.append(f"[{i}] source={src}{page_s}\n{h['text']}")
@@ -96,6 +109,21 @@ def ask(
     def status(text: str) -> None:
         if on_status is not None:
             on_status(text)
+
+    if CORPUS_INGEST.match(question.strip()):
+        rebuild = CORPUS_REBUILD.search(question) is not None
+        written = ingest(settings, rebuild=rebuild, on_status=status)
+        coverage = corpus_coverage(
+            settings.raw_docs_dir,
+            settings.chroma_dir,
+            settings.collection_name,
+        )
+        verb = "Rebuilt" if rebuild else "Ingested"
+        return Answer(
+            question=question,
+            answer=f"{verb} the corpus. Wrote {written} chunks.\n{format_coverage(coverage)}",
+            contexts=[],
+        )
 
     if CORPUS_STATUS.search(question):
         status("Checking the index…")
@@ -112,7 +140,8 @@ def ask(
 
     status("Searching the corpus…")
     hits = retrieve(settings, question)
-    status(f"Found {len(hits)} passages. Writing an answer…")
+    status(f"Found {len(hits)} passages.")
+    status("Writing an answer…")
     context = format_context(hits)
     user = f"Context:\n{context}\n\nQuestion: {question}\n\nAnswer from context only:"
     text = chat(settings, SYSTEM_PROMPT, user)
