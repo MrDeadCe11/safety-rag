@@ -1,79 +1,49 @@
-# Build plan — implement this yourself
+# Build plan: an evidence-first local safety assistant
 
-Goal: understand every layer by writing it. Stubs mark the seams; fill them in order.
+Search more of the corpus than the model can read. Use a typed LangGraph `StateGraph` to decide **what to look up next**, not to accumulate a conversation. Python runs the tools, checks the token budget, and resolves source references. The model can identify a missing fact; that request is not itself evidence.
 
-**How to implement each step (snippets + gotchas):** [IMPLEMENTATION.md](IMPLEMENTATION.md)
+[IMPLEMENTATION.md](IMPLEMENTATION.md) is the companion workshop: suggested modules, node contracts, Python snippets, and tests for each slice. The graph and tools below are **planned**, not existing commands.
 
-## Prerequisites
+## Starting point
 
-- [ ] Any **OpenAI-compatible** chat server reachable from this machine (`/v1/models` + `/v1/chat/completions`). Ollama, llama.cpp server, vLLM, LM Studio, Docker Model Runner, Omarchy Local AI, a one-click EXL kit, etc. — stack doesn’t matter.
-- [ ] `.env` filled from `.env.example`, **or** discovery enabled: leave `OPENAI_BASE_URL` / `LLM_MODEL` unset and let config find a live `/v1` (see IMPLEMENTATION.md §1–2).
-- [ ] Seed PDFs present under `data/raw/` (re-run `scripts/fetch_seed_docs.py` if needed)
-- [ ] Read [ARCHITECTURE.md](ARCHITECTURE.md), [CORPUS.md](CORPUS.md), [IMPLEMENTATION.md](IMPLEMENTATION.md), [EMBEDDINGS.md](EMBEDDINGS.md)
+The original foundation steps are in place: (1) settings, (2) local OpenAI-compatible chat, (3) cached local embeddings, (4) PDF ingest with an OCR fallback, (5) Chroma vector and identifier retrieval, and (6) a single-turn `ask()`. Step 7, the CLI, is only partly wired; use `uv run safety-rag gui` for the working chat path. See [CORPUS.md](CORPUS.md) and [EMBEDDINGS.md](EMBEDDINGS.md) for the data and model choices.
 
-## Suggested order
+Keep the existing index, `ask(settings, question, on_status) -> Answer`, GUI progress updates, and explicit corpus status/ingest commands. A graph change does not require re-ingestion. Today `TOP_K` limits vector candidates, not input tokens: exact identifier matches can add more, and the answer path formats and references every hit.
 
-### 1. Config
-Implement `load_settings()` in `config.py`.
-- Env overrides first; else **scan a configurable host/port range** for OpenAI-compatible gateways; resolve model id from `/v1/models` when `LLM_MODEL` is unset/`auto`.
-- No vendor-specific paths or fixed recipe names in the default path.
-- Prove: print settings — base URL, how it was found (env vs scan), resolved model id.
+## Build in four slices
 
-### 2. LLM smoke test
-Implement `build_llm` / `chat()` in `llm.py`.
-- Prove: one completion against the **resolved** gateway (“Reply with exactly: pong”), not a hard-coded port.
+### A. Cited Q&A with a bounded second search
 
-### 3. Embeddings
-Implement local embedder in `embeddings.py`. Model choice and corpus-size bands: [EMBEDDINGS.md](EMBEDDINGS.md). Pin the model for the corpus you intend to keep before the ingest you intend to keep.
-- Prove: embed two short strings; cosine similarity higher for related pair than unrelated.
+1. Record baseline retrieval on [questions.jsonl](../evals/questions.jsonl). Keep the embedder, index, cosine floor, and candidate count fixed while comparing paths.
+2. Wire `route → search → pack → assess`. Keep passages in a per-turn evidence store. Pass IDs, the target question, missing information, and counters between nodes. Pack only whole, applicable excerpts and their qualifiers into a fresh prompt.
+3. Give `assess` three exits: **ready** → validate and render; **need evidence** → one focused local follow-up by default; **need user input** → ask a specific question and retain the pending task locally. Repeated query, no new evidence, invalid model output, or exhausted budget → partial answer or abstention. Corpus management remains a direct path, never a model-selected action.
+4. Count every complete chat request with the served model's tokenizer/template and deployed context window. Reserve completion space, including reasoning. When the request cannot be measured or cannot fit, use already validated excerpts or ask for a narrower question. Don't guess capacity from the model name.
 
-### 4. Ingest (load → chunk → store)
-Implement `ingest.py`.
-- Start with **one** PDF, then all of `data/raw/`.
-- Prove: vector store directory exists; chunk count > 0.
+**Done when:** one query succeeds on the first pass, another needs exactly one follow-up, and a third stops with a named gap. Exact-token matches cannot overflow the prompt. References identify evidence used, not every candidate retrieved.
 
-### 5. Retrieve only
-Implement `retrieve()` in `query.py`. No LLM, no tool loop, no memory framework.
+### B. JSA outlines and procedure questions
 
-Two lookups on the chunks already stored, then one merged list:
+1. Distinguish *“What is a JSA?”*, *“Draft a JSA for this task”*, and *“What is the procedure for this machine?”*. For drafting, search for the underlying task before the name of the form.
+2. Allow organizing facts into task, hazards, and controls. Render rules, limits, and procedural steps from source spans, retaining order, scope, conditions, and exceptions. Never stitch general guidance into a purported site procedure. Missing fields are valid output.
 
-1. **Vector.** Embed the question with the same model and normalization as ingest. Take `top_k` nearest chunks.
-2. **Exact token.** If the question contains an identifier (`1910.147`, a CAS number, an equipment tag), also fetch stored chunks whose text contains that string. Chroma `where_document` `$contains` is enough at this size. A separate keyword index waits until the corpus is large.
+**Done when:** blood cleanup yields supported hazards and controls without an invented cleanup method; a confined-space checklist keeps its governing condition; the Site B and Bay 4 evals don't acquire invented site rules. A real citation to an inapplicable passage fails the test.
 
-Dedupe by chunk id. Keep vector order for the paraphrase hits. Include an exact-token hit even when its distance is worse. One call returns the hits. The function does not search a second time.
+### C. Site JSA templates and review
 
-- Prove: `retrieve "What is lockout/tagout?"` returns `osha3120…` near the top.
-- Prove: a question that quotes an identifier stored in that PDF (try `1910.147`) returns the chunk that contains it.
-- If the right file comes back as a whole page, change `chunk_page` to `chunk_size` / `chunk_overlap` and re-ingest that file before continuing.
+1. Add separate local actions for **use blank as template** and **review completed JSA**, including the last generated draft. Offer the blank in [OSHA's JHA worksheet](https://www.osha.gov/sites/default/files/Job_Hazard_Analysis_Worksheet.pdf) as an example; a site can use its own form.
+2. Preserve the original and a reusable field map. Handle fillable, flat, and scanned PDFs first; next JPEG/PNG, then DOCX tables and XLSX sheets behind one adapter contract. Preserve row/field locations, not just text. Preview uncertain mappings.
+3. Fill a copy; leave unknown site details and sign-offs blank. Link rows to citations and put overflow on continuation pages. For review, compare one row at a time with **independent** corpus evidence, keeping its headers and task. Report missing structure, unreadable input, unsupported claims, and applicable contradictions distinctly. No compliance sign-off.
 
-### 6. Ask (retrieve + generate)
-Wire prompt + LLM. The model sees only the hits from step 5. It does not search, and it does not get tools.
-- Enforce refuse-when-missing.
-- Prove: grounded question cites a source; Site B LOTO question refuses.
+**Done when:** two site layouts with different column orders round-trip correctly; a scan doesn't silently switch hazards between rows; a draft can't validate itself. Review points to both the draft field and supporting source when available. Uploads stay outside the reference index.
 
-### 7. CLI
-Wire `cli.py` commands to your functions.
-- Prove: `doctor`, `ingest`, `retrieve`, `ask` work end-to-end.
+### D. Permission-gated weather and mixed questions
 
-### 8. Eval pass
-Walk `evals/questions.jsonl` by hand (or a tiny runner you write).
-- Note failures; fix chunking / top-k / prompt before adding features.
+1. Use the existing `ALLOW_EXTERNAL_CALLS` setting. When enabled and weather is requested, query a real provider, initially the [US National Weather Service](https://www.weather.gov/documentation/services-web-api). Use supplied/configured coordinates; ask for location if absent. Don't send the question or corpus to the provider.
+2. For current conditions, choose the nearest reporting station with fresh, non-null data for the requested field. Return station, distance, observation time, units, and source. If none qualify, say unavailable.
+3. For a mixed question, render two independent results: **observation** and **corpus guidance**. A station reading is not an on-site measurement, a forecast, or a stop-work rule.
 
-### 9. Custom corpus
-Add ≥5 site-shaped docs under `data/raw/custom/` (see CORPUS.md). Re-ingest. Add eval questions.
+**Done when:** disabled means zero external requests; a stale nearest station falls back to the next valid station; missing location, provider failure, and out-of-coverage points never produce invented weather. A failed weather branch doesn't erase a supported corpus answer.
 
-## Done when
+## What to build first
 
-- [ ] You can explain each step of ARCHITECTURE.md without notes
-- [ ] Grounded ask works against **whichever OpenAI-compatible model discovery (or `.env`) points at** — swap server/model without code changes
-- [ ] At least two refuse cases pass
-- [ ] Custom docs change answers in a way you can demonstrate
-
-## Deliberately later
-
-- A second retrieve after one query rewrite. Cap it at one extra search. Do not grow this into an agent that searches until it decides to stop.
-- A separate keyword index. Step 5's `$contains` scan is the small-corpus version of exact-token lookup.
-- Memory frameworks and knowledge graphs (Letta, Mem0, and similar). This product is not conversation memory.
-- Better PDF parsing / tables / figures (`~/Tools/RAG-Anything`)
-- FastAPI + Docker (portfolio piece 2)
-- LangSmith / automated eval harness
+Stop after Slice A and compare source recall, maximum prompt tokens, retrieval calls, and refusal behavior against the baseline. If the second search finds the right page but the prompt loses a qualifier, fix evidence packing before adding forms or tools. Neither a larger model nor a longer tool loop fixes a misquoted rule.

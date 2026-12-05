@@ -1,448 +1,268 @@
-# Implementation guide — hints & snippets
+# Implementation workshop: small-context LangGraph
 
-Not a finished solution. Each section shows **the shape** of the code and the gotchas. Fill the stubs; don’t paste blindly.
+Follow [PLAN.md](PLAN.md) one slice at a time. **Start with a question, two fixture passages, and a fake model.** You should be able to prove the edges work before loading embedding weights or starting the chat server. The examples below are building blocks, not APIs that already exist in this repo. Helper names introduced in a snippet are yours to implement.
 
-Deps to add as you go (`uv add …`):
+## Baseline: start from what works
 
-| Step | Packages |
-|---|---|
-| 1 | already have `python-dotenv` |
-| 2 | `openai` **or** raw `httpx` (already listed) |
-| 3–5 | `sentence-transformers`, `numpy` (usually pulled in), plus a store e.g. `chromadb` |
-| 4 | `pypdf` (or `pymupdf`) |
-| 7 | `typer` already listed |
+1. **Config.** [config.py](../src/safety_rag/config.py) resolves the local endpoint, model, and collection. Use the same settings on both sides of the comparison. For diagnostics, record model ID and counts, not the settings object (it contains the API key).
+2. **Chat.** [llm.py](../src/safety_rag/llm.py) sends system and user messages plus a completion limit and optional thinking budget. For graph decisions, expose the final message content **and finish reason** separately. The current `visible_reply()` can return reasoning when content is empty; never parse that fallback as a decision.
+3. **Embeddings.** The three-string lockout/tagout vs. bloodborne-pathogens cosine check is already implemented: `uv run python -m safety_rag.embeddings`. It checks ranking, not chat context length. Use the cached model used to build the collection; see [EMBEDDINGS.md](EMBEDDINGS.md).
+4. **Ingest.** [ingest.py](../src/safety_rag/ingest.py) assigns source, **one-based physical PDF page**, and a page-local chunk ordinal. It already calls Tesseract for pages without text. Do not rebuild the collection for this workshop.
+5. **Retrieve.** [query.py](../src/safety_rag/query.py) exposes `retrieve(settings, question)`. It returns `{id, text, metadata, distance, ...}` hits, merging vector neighbors with exact identifier matches. A search can return more than `top_k`.
+6. **Compare.** Use `uv run safety-rag gui` for interactive baseline answers. For repeatable numbers, iterate [questions.jsonl](../evals/questions.jsonl); record whether `expected_source_substr` occurs in the retrieved sources and whether the two `refuse-*` questions actually refuse the site-specific request. Don't treat the presence of a filename as proof the answer is right.
 
----
+## A1. Separate graph state from evidence
 
-## 1. Config (`config.py`)
+When implementing, run `uv add langgraph`. Keep the existing local OpenAI client; LangGraph doesn't require switching the model backend, enabling remote tracing, or using a message-history agent. Suggested split: `graph.py` for edges, `evidence.py` for retrieval/packing, `budget.py` for model profiles. Keep `query.ask()` as the façade for [gui.py](../src/safety_rag/gui.py).
 
-**Idea:** one `Settings` object; everything else takes `settings`, not scattered `os.getenv`. Chat talks to **any OpenAI-compatible** server. Do not hard-code vendor, host OS, recipe names, or a single port.
-
-### Resolution order (chat)
-
-1. **Explicit env wins:** `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `LLM_MODEL` when set (and `LLM_MODEL` not `auto`).
-2. **Else discover** a live OpenAI-compatible base URL by scanning (below).
-3. **Model id:** if `LLM_MODEL` is unset / empty / `auto`, `GET {base}/models` (send Bearer if you have a key) and take a served id from the JSON — usually `data[0].id`. Some servers also list under `models[]`; accept either. Never invent a name that isn’t in that response.
-4. If discovery finds **zero** endpoints → fail with “set `OPENAI_BASE_URL` or start a local OpenAI-compatible server.” If **several** → fail or require disambiguation (`OPENAI_BASE_URL` / `OPENAI_PORT`); don’t silently pick.
-
-Embeddings stay local (`EMBEDDING_MODEL`); the chat server is **not** an embedder unless you deliberately point embed traffic there later.
-
-### Discover OpenAI-compatible gateways (port scan)
-
-Contract you’re probing: `GET http://{host}:{port}/v1/models` returns JSON with at least one model id. Optional `Authorization: Bearer {key}`.
-
-**Knobs (env, with sensible defaults — tune per machine, don’t bake one stack in):**
-
-| Env | Role | Example default |
-|---|---|---|
-| `OPENAI_HOST` | Host to probe | `127.0.0.1` |
-| `OPENAI_PORT` | Single port; skip range scan if set | (unset) |
-| `OPENAI_PORT_RANGE` | Inclusive range to scan | `11434,12434-12449,8080,8888` or similar — **you choose**; document in `.env.example` |
-| `OPENAI_API_KEY` | Bearer for probes + chat | `local` / empty / real secret |
-| `OPENAI_SCAN_TIMEOUT` | Per-port timeout | `1.0`–`2.0` seconds |
-
-**Algorithm:**
-
-1. Build the port list: `OPENAI_PORT` alone, else parse `OPENAI_PORT_RANGE` (support `N` and `A-B` tokens).
-2. For each port, request `http://{OPENAI_HOST}:{port}/v1/models` with a short timeout.
-   - **Hit:** HTTP 200 + parseable body with ≥1 model id (`data[].id` or equivalent).
-   - **Auth wall:** HTTP 401/403 → retry once with `OPENAI_API_KEY` if you hadn’t sent it; still failing → record as “needs key” (not a silent miss). If the user set a key and it’s wrong, surface that.
-   - **Miss:** connection refused, timeout, non-JSON, empty model list.
-3. Collect hits. One hit → `openai_base_url = http://{host}:{port}/v1`. Multiple → require explicit `OPENAI_BASE_URL` (print the candidates in the error / `doctor`).
-4. Resolve `llm_model` from that base’s `/v1/models` unless env fixed it.
-
-Keep the scanner **protocol-only**. No reads of `~/.local/state/...`, Docker inspect, or vendor config in the default path. Those can be optional helpers later; they must not be required for another machine or stack.
+Start with two objects. The **turn state** travels through the graph. The **evidence store** is a local snapshot for this turn: `{chunk_id: original_hit}` plus `{short_id: span}`. Never reuse `E1` from another turn. Pass the store, settings, and status callback to node functions via injected dependencies, not via a system prompt.
 
 ```python
-import os
+from dataclasses import dataclass
+from typing import Literal, TypedDict
+
+@dataclass(frozen=True)
+class Span:
+    chunk_id: str
+    start: int  # character offsets in the original stored text
+    end: int    # exclusive
+
+class Turn(TypedDict, total=False):
+    question: str
+    intent: Literal["qa", "jsa", "procedure", "review", "weather"]
+    query: str
+    queries_run: list[str]
+    candidates: list[str]  # ordered span IDs, not page text
+    offered: list[str]     # IDs actually shown on this assessment call
+    kept: list[str]        # validated IDs accumulated across calls
+    gap: str
+    next_query: str
+    decision: Literal["ready", "need_evidence", "need_user_input", "invalid"]
+    clarification: str
+    answer: str
+```
+
+In the router, keep explicit ingest/status commands outside the model. Route a factual “What is a JSA?” to Q&A, not the draft formatter. Later add an optional weather flag for mixed questions and document/template IDs for form work. Start a fresh state per request; the Tk worker can still call `ask(settings, question, on_status=report)`.
+
+**Checkpoint:** inject a search spy and a model spy. A corpus-status request must call neither. A normal question must never invoke ingest, even if a model reply resembles a tool call.
+
+## A2. Search broadly; pack narrowly
+
+1. Search the underlying task while retaining task qualifiers and identifiers. For “write a JSA for cleaning up blood,” try `cleaning up blood`; for a named machine, keep its name. Reuse `retrieve()` initially. Deduplicate hits by stored ID; retain vector rank and exact-identifier matches. Prefer passages about the task over cover sheets or glossaries. Don't tune the embedding model and the graph in the same comparison.
+2. Make candidate spans from coherent source blocks, not arbitrary token slices. Use the indexed source/page and numeric ordinal to recover neighboring chunks if a list item depends on a heading, exception, or preceding instruction. Preserve order and page boundaries. A multi-page excerpt needs spans and citations for both pages. If the condition can't be recovered, don't render the fragment as a rule.
+3. Give each span a short handle such as `E1`. Persist source text **outside** the graph prompt. Do not derive page numbers from the handle or from a filename the model supplies.
+
+```python
+from safety_rag.query import passage_label
+
+def resolve_span(span, chunks):
+    hit = chunks[span.chunk_id]
+    text = hit["text"]
+    if not 0 <= span.start < span.end <= len(text):
+        raise ValueError("span outside source chunk")
+    return text[span.start:span.end], passage_label(hit)
+```
+
+**Checkpoint:** verify a checklist header and its item resolve in order, and that page 17 still renders as p.17. Test an identifier yielding more candidates than `TOP_K`. The candidates may grow; the model prompt must not.
+
+## A3. Budget the actual request
+
+Add a context profile per **deployed** model/server in [config.py](../src/safety_rag/config.py). Use the server's configured window, not the model family's advertised maximum. Build `count_request(messages)` using the server tokenizer or the same local tokenizer **and chat template**, including system instructions, schema text, role wrappers, and assistant generation prefix. MiniLM token counts and character counts are not substitutes.
+
+Set `completion_reserve` from the cap actually sent to the server. If reasoning consumes that same completion allowance, count it once. Account separately for any backend-specific overhead not already counted. Count the very same request you will send.
+
+```python
+def pack(ids, make_messages, count_request, window, completion_reserve):
+    """make_messages(ids) resolves only those spans and includes fixed instructions."""
+    room = window - completion_reserve
+    if count_request(make_messages([])) > room:
+        raise ValueError("fixed request exceeds input budget")
+    offered = []
+    for sid in ids:
+        trial = [*offered, sid]
+        if count_request(make_messages(trial)) <= room:
+            offered = trial
+    return offered
+```
+
+Don't call the model on an empty pack or under an unknown profile. If necessary, work one JSA section or bounded batch at a time, keeping only supported IDs between batches. Stop if the next batch makes no progress. If no complete evidence unit fits, show already validated excerpts or ask to narrow the question. Do not trim a negation or exception to make a span fit.
+
+**Test the boundary without a model:**
+
+```python
+def test_pack_boundary():
+    # Fake tokenizer: 6 fixed tokens, plus the length of each fixture.
+    size = {"E1": 4, "E2": 1}
+    count = lambda ids: 6 + sum(size[i] for i in ids)
+    assert pack(["E1", "E2"], list, count, 14, 4) == ["E1"]
+    assert pack(["E1", "E2"], list, count, 15, 4) == ["E1", "E2"]
+```
+
+Then repeat with the real small and large deployment profiles: exact fit, one token over, and fixed prompt alone too long. Compare the local counter to server-reported prompt usage on known requests before relying on it.
+
+## A4. Let the model request evidence, not execute a tool
+
+Give the assessor a fresh prompt containing the task, current gap, and **only the offered spans**. Ask for one small decision object. Example after the first blood-cleanup search:
+
+```json
+{"decision":"need_evidence","kept":["E2"],"gap":"surface cleanup method","next_query":"blood spill contaminated surface cleanup"}
+```
+
+Accept `ready`, `need_evidence` (gap plus one query), or `need_user_input` (one question). Schema-validate final JSON; reject missing/extra fields inappropriate to that decision, unknown IDs, tool-call text, truncated completions, and reasoning-only output. Validate new selections against **this call's** `offered` IDs, not everything in Chroma. Merge validated selections with earlier `kept` IDs. Never feed an invalid reply back as evidence.
+
+The following is a first working **graph shape**. Each injected node is a callable `Turn -> dict` returning updates. `search` records the query it actually executed, adds new spans to the turn store, and sets `candidates` to new or newly contextualized IDs; `pack_node` sets `offered`. `assess` replaces the current decision fields on each pass. `retry` sets `query` from `next_query` and clears pass-local candidates/offered; it does not clear `kept` or `queries_run`.
+
+```python
+from langgraph.graph import END, START, StateGraph
+
+def norm(q):
+    return " ".join(q.casefold().split())
+
+def after_assess(s):
+    if s["decision"] == "need_user_input":
+        return "clarify"
+    q = norm(s.get("next_query", ""))
+    tried = s["queries_run"]
+    if (s["decision"] == "need_evidence" and q and s.get("gap")
+            and len(tried) < 2 and q not in {norm(v) for v in tried}):
+        return "retry"
+    return "render"
+
+def build_core(search, pack_node, assess, retry, clarify, render):
+    g = StateGraph(Turn)
+    for name, fn in [
+        ("search", search), ("pack", pack_node), ("assess", assess),
+        ("retry", retry), ("clarify", clarify), ("render", render),
+    ]:
+        g.add_node(name, fn)
+    g.add_edge(START, "search")
+    g.add_edge("search", "pack")
+    g.add_conditional_edges("pack", lambda s: "assess" if s["offered"] else "render",
+                            {"assess": "assess", "render": "render"})
+    g.add_conditional_edges("assess", after_assess,
+                            {n: n for n in ("retry", "clarify", "render")})
+    g.add_edge("retry", "search")
+    g.add_edge("clarify", END)
+    g.add_edge("render", END)
+    return g.compile()
+```
+
+In `ask()`, after direct commands and intent routing, invoke the compiled core with `question`, the initial `query`, `intent`, and empty ID/history lists. Convert its result back to the existing `Answer(question, answer, contexts)` shape. Keep retrieved context available for callers/debugging; compute displayed references separately from validated selections. Keep progress callbacks outside all prompts.
+
+`clarify` returns a concrete question and locally retains just enough to resume the pending task (task, site/row key, kept evidence handles and their store). “Which machine?” is appropriate when no machine was named. If the machine was already identified but its procedure isn't in the corpus, report that gap instead. A user's reply is a lookup key, not documentary authority. For multirow review, allow an initial lookup per row but share the document turn's follow-up allowance; don't silently restart a retry loop for each field.
+
+**Checkpoint:** mock the assessor to emit `ready`, then in a separate test `need_evidence → ready`. Assert one and two retrievals respectively. Also test duplicate query, same hits on retry, unknown ID, empty pack, malformed JSON, and clarification. Invalid or exhausted paths may render earlier supported selections; they must never render the model's discarded text.
+
+## B. Render a cited answer, JSA, or procedure
+
+Extend the selector to associate IDs with output slots (`answer`, `hazard`, `control`, `procedure`). Store the association alongside the validated IDs. **Do not** let the model provide the quote, page number, or a new procedural sentence. For example, after checking relevance, the renderer can build a bullet like this:
+
+```python
+def cited_bullet(sid, spans, chunks):
+    quote, label = resolve_span(spans[sid], chunks)
+    return f"- {quote} [source: {label}]"
+```
+
+- **Q&A:** answer the question with relevant selections; build the references list from used spans only. No applicable evidence → say what could not be established.
+- **JSA:** use the named task as a label. Group supported facts as hazards and controls without requiring the source to say “JSA.” An unsupported field reads “not found in the retrieved passages.” A training requirement about PPE is not itself a hazard or a prescription for a particular item of PPE.
+- **Procedure/rule/limit:** require applicable source wording with its scope, sequence, units, and exceptions. For an exact site procedure, require a matching site/equipment document; a real generic OSHA citation does not suffice. Show a supported excerpt as an excerpt, not as the whole procedure. Unresolved applicability means partial answer or abstention.
+
+**Checkpoint:** run the blood-cleanup, checklist, Site B, and Bay 4 cases in [PLAN.md](PLAN.md). Add a negative fixture with a relevant-sounding quote about chemical contact for a question about blood. A citation validator can prove text came from a page, **not** that it applies. Check that judgment in the eval.
+
+## C1. Import a blank site JSA and fill a copy
+
+Add local file actions in [gui.py](../src/safety_rag/gui.py). Keep uploads and generated documents **outside `data/raw/`**; they are work material, not authorities. A site may use its own blank, or the blank in [OSHA's example worksheet](https://www.osha.gov/sites/default/files/Job_Hazard_Analysis_Worksheet.pdf). Treat sample entries and labels as layout, not site rules.
+
+1. Define a shared document adapter before adding file types. A field needs its original label, stable row/field key, location, value, and extraction state. Preserve repeated header context, custom fields, and checkboxes. Keep immutable originals and key saved maps to a template version so a revised layout doesn't silently reuse old positions.
+
+```python
 from pathlib import Path
-from dotenv import load_dotenv
+from typing import Protocol
 
-def load_settings() -> Settings:
-    load_dotenv(ROOT / ".env")
+@dataclass(frozen=True)
+class Cell:
+    key: str             # stable within this document, e.g. "p2:row3:control"
+    label: str
+    locator: str         # field name, page + rectangle, or sheet + address
+    value: str
+    state: Literal["read", "blank", "uncertain"]
 
-    def path_from_env(key: str, default: str) -> Path:
-        value = Path(os.getenv(key, default))
-        return value if value.is_absolute() else ROOT / value
-
-    # Pseudocode — implement resolution + scan above.
-    # base = OPENAI_BASE_URL or unique scan hit
-    # key  = OPENAI_API_KEY or ""
-    # model = LLM_MODEL if set and not "auto" else first id from GET {base}/models
-
-    return Settings(
-        openai_base_url=...,  # http://127.0.0.1:<port>/v1
-        openai_api_key=...,
-        llm_model=...,        # id from /v1/models
-        embedding_model=os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"),
-        raw_docs_dir=path_from_env("RAW_DOCS_DIR", "data/raw"),
-        chroma_dir=path_from_env("CHROMA_DIR", "data/processed/chroma"),
-        collection_name=os.getenv("COLLECTION_NAME", "safety_docs"),
-        top_k=int(os.getenv("TOP_K", "5")),
-        chunk_size=int(os.getenv("CHUNK_SIZE", "800")),
-        chunk_overlap=int(os.getenv("CHUNK_OVERLAP", "120")),
-        llm_temperature=float(os.getenv("LLM_TEMPERATURE", "0.1")),
-        llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "512")),
-    )
+class FormAdapter(Protocol):
+    def read(self, source: Path) -> list[Cell]: ...
+    def fill_copy(self, source: Path, fields: dict[str, str], dest: Path) -> None: ...
 ```
 
-**Prove:**
-```bash
-# any OpenAI-compatible server up; or set OPENAI_BASE_URL explicitly
-uv run python -c "from safety_rag.config import load_settings; print(load_settings())"
-# Expect a resolved …/v1 base and llm_model matching that server’s /v1/models
-```
-
----
-
-## 2. LLM ping (`llm.py`)
-
-**Idea:** any OpenAI-compatible `/v1/chat/completions` server. No vendor SDK — base URL + optional Bearer key + served model id from settings.
-
-### Option A — `openai` SDK
+2. **Fillable PDFs first.** Inspect `PdfReader(path).get_fields() or {}` and each page's widget annotations. Keep field names and page geometry; labels need not match field names. Preview a map from those fields to semantic slots and save corrections. For a first fill test with a known text field:
 
 ```python
-from openai import OpenAI
+from pypdf import PdfReader, PdfWriter
 
-def chat(settings: Settings, system: str, user: str) -> str:
-    client = OpenAI(base_url=settings.openai_base_url, api_key=settings.openai_api_key)
-    resp = client.chat.completions.create(
-        model=settings.llm_model,
-        temperature=settings.llm_temperature,
-        max_tokens=settings.llm_max_tokens,
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    )
-    return (resp.choices[0].message.content or "").strip()
+def fill_text_fields(blank, dest, values_by_pdf_name):
+    writer = PdfWriter()
+    writer.append(PdfReader(blank))  # keep the AcroForm structure
+    for page in writer.pages:
+        if page.get("/Annots"):
+            writer.update_page_form_field_values(page, values_by_pdf_name,
+                                                 auto_regenerate=False)
+    with open(dest, "xb") as out:  # new copy, never overwrite the template
+        writer.write(out)
 ```
 
-### Option B — raw `httpx`
+3. **Flat/scanned PDFs next.** Map printed cells by page and rectangle. Use native positioned text if available; otherwise rasterize locally and request Tesseract TSV word boxes/confidence (not just stdout text). Account for rotation, scale, and coordinate origins. Checkboxes and empty cells need geometry, not an OCR string. Display the mapped page and let the user correct uncertain associations. Reuse that path for JPEG/PNG; add DOCX table and XLSX sheet adapters later. Unknown format → explicit unsupported result.
+4. **Render.** Populate only supplied site details and supported selections. Leave unknown facts and signatures blank. Write mapped text in a copy or overlay; reference each row, even if citations live on an appendix page. Measure field space and route overflow to linked continuation pages. Stage a complete output then publish it so a failed export doesn't look finished.
+
+**Checkpoint:** reopen the filled copy and check appearance, row associations, citations, and continuation text. Use two forms whose hazard/control columns are reversed, then a scan with an unreadable cell. The original bytes must be unchanged.
+
+## C2. Review a completed JSA
+
+Reuse `FormAdapter.read()`. A completed form need not have a saved template. The same reviewer can take normalized rows from a just-generated JSA. Pass `document_id`, `row_key`, and evidence IDs around the graph; load only that row and governing headers when assessing it.
+
+1. Check structure first: a truly blank control and a control that OCR could not read are **different findings**. Check each hazard is associated with a control in the same step. Don't infer associations from flat reading order.
+2. Search the **reference** corpus independently for the row's task and claim. The uploaded draft is the subject of review; exclude its own content/duplicates as support, even if a copy was indexed separately. If all relevant evidence is general, don't label a site-specific claim “verified.”
+3. Return a finding at the original locator, not a rewritten document. Use a typed record, for example:
 
 ```python
-import httpx
-
-def chat(settings: Settings, system: str, user: str) -> str:
-    url = settings.openai_base_url.rstrip("/") + "/chat/completions"
-    payload = {
-        "model": settings.llm_model,
-        "temperature": settings.llm_temperature,
-        "max_tokens": settings.llm_max_tokens,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    }
-    r = httpx.post(
-        url,
-        headers={"Authorization": f"Bearer {settings.openai_api_key}"},
-        json=payload,
-        timeout=120.0,
-    )
-    r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"].strip()
+@dataclass(frozen=True)
+class Finding:
+    locator: str
+    draft_wording: str
+    status: Literal["missing_field", "unreadable", "unlinked_control",
+                    "supported", "contradicted", "not_verified"]
+    evidence_ids: tuple[str, ...] = ()
 ```
 
-**Gotchas**
-- Base URL must include `/v1` (scanner builds `http://host:port/v1`).
-- Some servers ignore the API key; some require it (401 without Bearer). Discovery should try with the configured key and report auth failures clearly — don’t assume “no key needed.”
-- `model` must be an id from that server’s `/v1/models`, not a folder name, recipe id, or Hugging Face repo path unless the server itself registers it that way.
-- Reasoning / “thinking” models may fill `reasoning` / `reasoning_content` before `content`. If pong is empty, raise `LLM_MAX_TOKENS` or treat non-empty reasoning fields as a successful smoke when `content` is blank.
-- Narrow `OPENAI_PORT_RANGE` on shared machines; a wide scan is convenience, not a security boundary.
-- Multiple stacks on one host → multiple hits; force `OPENAI_BASE_URL` or `OPENAI_PORT`.
+Only mark a contradiction when an applicable source conflicts with the actual wording. For `supported` or `contradicted`, resolve and display the independent quote/page. Offer a correction only when supported. No evidence means *not verified*, not *violation*. Keep a list of unprocessed rows if a review stops partway; don't report a complete review or compliance sign-off.
 
-**Prove:**
-```bash
-# replace HOST/PORT/KEY with whatever your server uses; or rely on discovery
-curl -s "http://127.0.0.1:${PORT}/v1/models" -H "Authorization: Bearer ${OPENAI_API_KEY:-local}"
-uv run python -c "
-from safety_rag.config import load_settings
-from safety_rag.llm import chat
-print(chat(load_settings(), 'You are terse.', 'Reply with exactly: pong'))
-"
-```
+**Checkpoint:** plant a blank field, unclear scan, unsupported number, and an actual conflict in separate rows. Verify finding type, locator, and corpus citation as appropriate. Review itself must not modify the source.
 
----
+## D. Add weather without making it a source of rules
 
-## 3. Embeddings (`embeddings.py`)
-
-**Idea:** the chat model is not the embedder. Load a local sentence model, normalize vectors so cosine is the dot product, and put that model's document prefix and query instruction in the two methods below. Which model goes with which corpus: [EMBEDDINGS.md](EMBEDDINGS.md). The three-string proof can use MiniLM. An index you keep uses the model that table assigns to the corpus you intend to store.
+Make weather a Python tool with typed inputs, not an arbitrary URL fetched by the model. Dispatch only for weather or mixed requests. Gate **before any network access**, including location resolution. Use supplied coordinates or a configured site location; ask if missing. The first adapter targets US coverage: see the [NWS API documentation](https://www.weather.gov/documentation/services-web-api).
 
 ```python
-from sentence_transformers import SentenceTransformer
-
-class LocalEmbeddings:
-    def __init__(self, model_name: str) -> None:
-        self.model = SentenceTransformer(model_name)
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        vectors = self.model.encode(texts, normalize_embeddings=True)
-        return [v.tolist() for v in vectors]
-
-    def embed_query(self, text: str) -> list[float]:
-        return self.model.encode([text], normalize_embeddings=True)[0].tolist()
+def current_conditions(settings, coords, field, provider, fresh):
+    if not settings.allow_external_calls:
+        return {"status": "disabled"}
+    if coords is None:
+        return {"status": "need_location"}
+    stations = provider.nearby(coords)
+    for station in sorted(stations, key=lambda s: s.distance_km):
+        obs = provider.latest(station, field)  # None if unavailable at this station
+        if obs is not None and obs.value is not None and fresh(obs.timestamp):
+            return {"status": "ok", "station": station.id, "km": station.distance_km,
+                    "value": obs.value, "unit": obs.unit, "time": obs.timestamp,
+                    "source": obs.url}
+    return {"status": "unavailable"}
 ```
 
-**Prove similarity intuition:**
-```python
-import numpy as np
-emb = LocalEmbeddings("sentence-transformers/all-MiniLM-L6-v2")
-a, b, c = emb.embed_documents([
-    "lockout tagout energy isolation",
-    "control of hazardous energy LOTO",
-    "bloodborne pathogens needle stick",
-])
-cos = lambda x, y: float(np.dot(x, y))  # already normalized
-print(cos(a, b), cos(a, c))  # first should be higher
-```
+Implement `nearby` with `GET /points/{lat},{lon}`, follow `properties.observationStations`, and calculate distance from the **requested coordinates** to returned station coordinates. `latest` reads `/stations/{id}/observations/latest`. Use a descriptive User-Agent, timeouts, observation time (not fetch time), explicit units, and a configurable freshness limit. Handle out-of-coverage, provider errors, and absent fields. A zero wind reading is not missing. Send no site name, question, attachment, or source passages to the provider.
 
-First `SentenceTransformer(...)` download needs network once; after that it’s cached under `~/.cache`.
+For mixed questions, join two independently rendered sections. Weather failure changes the observation section only. A nearby station cannot establish the wind at a particular lift, tomorrow's forecast, or the site's stop-work threshold.
 
----
+**Checkpoint:** inject a provider spy that raises if called with `ALLOW_EXTERNAL_CALLS=false`. With it enabled, test a stale closest station followed by a fresh farther one, all stations missing the field, unknown coordinates, and a failed lookup alongside valid corpus guidance. Then try one enabled lookup against the real provider.
 
-## 4. Ingest (`ingest.py`)
+## Verify each slice before the next
 
-Break it into three loops you can test separately: **load → chunk → upsert**.
+Put fixture tests under `tests/`. Use `unittest` or your chosen runner; with `unittest`, run `uv run python -m unittest discover -s tests` after creating `TestCase` methods. Use synthetic passages/decisions and a fake provider first. Then run the same questions in the GUI against a real local model. Record per-call prompt tokens vs. window, retrieval count, cited span IDs, and missing fields. Keep diagnostics out of the model context.
 
-### 4a. Load one PDF
-
-```python
-from pypdf import PdfReader
-
-def load_pdf(path: Path) -> list[dict]:
-    """Return [{'text': ..., 'source': str, 'page': int}, ...]"""
-    reader = PdfReader(str(path))
-    pages = []
-    for i, page in enumerate(reader.pages):
-        text = page.extract_text() or ""
-        if text.strip():
-            pages.append({"text": text, "source": str(path), "page": i})
-    return pages
-```
-
-Wrap in `try/except` so one corrupt PDF doesn’t kill the whole run.
-
-### 4b. Chunk
-
-Simple character window is enough for v1 (you can switch to token-aware later):
-
-```python
-def chunk_text(text: str, size: int, overlap: int) -> list[str]:
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = start + size
-        chunks.append(text[start:end])
-        if end >= len(text):
-            break
-        start = end - overlap
-    return chunks
-```
-
-Or use `langchain_text_splitters.RecursiveCharacterTextSplitter` if you prefer — same idea.
-
-Attach metadata to every chunk: `source`, `page`, maybe `chunk_id`.
-
-### 4c. Persist (Chroma example)
-
-```python
-import chromadb
-from chromadb.config import Settings as ChromaSettings
-
-def get_collection(settings: Settings, rebuild: bool = False):
-    if rebuild and settings.chroma_dir.exists():
-        import shutil
-        shutil.rmtree(settings.chroma_dir)
-    settings.chroma_dir.mkdir(parents=True, exist_ok=True)
-    client = chromadb.PersistentClient(path=str(settings.chroma_dir))
-    # if rebuild, delete collection or wipe dir as above
-    return client.get_or_create_collection(name=settings.collection_name)
-
-# upsert in batches
-collection.add(
-    ids=[...],           # unique strings
-    documents=[...],     # chunk texts
-    metadatas=[...],     # {source, page}
-    embeddings=[...],    # from LocalEmbeddings.embed_documents
-)
-```
-
-**Prove:** after ingest, `settings.chroma_dir` exists and `collection.count()` > 0. Start with **one** PDF (`osha3120-lockout-tagout.pdf`) before walking all of `data/raw/`.
-
-**Gotchas**
-- Chroma `ids` must be unique across the collection.
-- Batch embed (e.g. 32–64 texts) or you’ll wait forever.
-- `page` in pypdf is 0-based; show humans `page + 1`.
-
----
-
-## 5. Retrieve (`query.py`)
-
-**Idea:** one function, no LLM. Vector search for paraphrase, plus an exact-token fetch when the question names an identifier. Merge by chunk id. Open the existing collection; do not wipe it. See [PLAN.md](PLAN.md) step 5.
-
-```python
-import re
-
-from safety_rag.embeddings import LocalEmbeddings
-
-# 1910.147 and 50-00-0. Add an equipment-tag pattern when a site doc has one.
-IDENTIFIERS = re.compile(r"\b\d{3,4}\.\d{1,4}\b|\b\d{2,7}-\d{2}-\d\b")
-
-def retrieve(settings: Settings, question: str) -> list[dict]:
-    emb = LocalEmbeddings(settings)
-    collection = get_collection(settings)  # existing store; embedding_function=None
-    qvec = emb.embed_query(question)
-    result = collection.query(query_embeddings=[qvec], n_results=settings.top_k)
-    hits = []
-    seen = set()
-    for doc, meta, dist, cid in zip(
-        result["documents"][0],
-        result["metadatas"][0],
-        result["distances"][0],
-        result["ids"][0],
-    ):
-        seen.add(cid)
-        hits.append({"id": cid, "text": doc, "metadata": meta, "distance": dist})
-    for token in IDENTIFIERS.findall(question):
-        found = collection.get(where_document={"$contains": token}, include=["documents", "metadatas"])
-        for cid, doc, meta in zip(found["ids"], found["documents"], found["metadatas"]):
-            if cid in seen:
-                continue
-            seen.add(cid)
-            hits.append({"id": cid, "text": doc, "metadata": meta, "distance": None})
-    return hits
-```
-
-Exact-token hits are appended. They do not replace a closer paraphrase hit. No second query, and no call to the chat model.
-
-**Prove by eye:**
-
-- `What is lockout/tagout?` → sources containing `osha3120`.
-- A question that quotes an identifier stored in that PDF (`1910.147` if the page text has it) → the chunk that contains the token, even when the rest of the wording is unrelated.
-- If the hit is the whole page, fix `chunk_page` to `chunk_size` / `chunk_overlap` and re-ingest before calling this done.
-
-If the vector proof fails, check: same embedding model as ingest? query normalized like the stored vectors? collection opened with `embedding_function=None`?
-
----
-
-## 6. Ask — grounded generation (`query.py`)
-
-**Idea:** the model only sees retrieved text. Your system prompt is the product.
-
-```python
-SYSTEM = """You are a workplace safety assistant.
-Answer ONLY using the provided context.
-If the context is insufficient, say you don't know and what is missing.
-Cite sources as [source: <filename> p.<page>].
-Do not invent procedures, limits, or site-specific rules."""
-
-def format_context(hits: list[dict]) -> str:
-    blocks = []
-    for i, h in enumerate(hits, 1):
-        meta = h["metadata"]
-        src = Path(meta.get("source", "?")).name
-        page = meta.get("page")
-        page_s = f" p.{int(page) + 1}" if page is not None else ""
-        blocks.append(f"[{i}] source={src}{page_s}\n{h['text']}")
-    return "\n\n".join(blocks)
-
-def ask(settings: Settings, question: str) -> Answer:
-    hits = retrieve(settings, question)
-    # optional: if best distance is terrible, refuse without calling the LLM
-    context = format_context(hits)
-    user = f"Context:\n{context}\n\nQuestion: {question}\n\nAnswer from context only:"
-    text = chat(settings, SYSTEM, user)
-    return Answer(question=question, answer=text, contexts=hits)
-```
-
-**Refuse policy (pick one and stick to it)**
-1. **Prompt-only** — trust the system prompt (simple; models sometimes ignore it).
-2. **Score gate** — if top distance/similarity is worse than a threshold, return a fixed “I don’t know…” string without calling the LLM.
-3. **Both** — gate + prompt.
-
-Test with `evals/questions.jsonl` `refuse-1` / `refuse-2` (Site B packaging line, Bay 4 crane plan).
-
----
-
-## 7. CLI (`cli.py`)
-
-Wire stubs to real functions. Pattern:
-
-```python
-@app.command("ask")
-def ask_cmd(question: str, show_context: bool = False) -> None:
-    settings = load_settings()
-    result = ask(settings, question)
-    if show_context:
-        for i, h in enumerate(result.contexts, 1):
-            typer.echo(f"--- {i} {h['metadata']}")
-            typer.echo(h["text"][:400])
-    typer.echo(result.answer)
-```
-
-`doctor` should:
-1. Print resolved settings (base URL, model id, discovery vs env, embed model, paths, port range used)
-2. `GET {base}/models` (with key if set) — list served ids; confirm `settings.llm_model` is among them
-3. Clear errors: no hits → “set `OPENAI_BASE_URL` or start an OpenAI-compatible server”; multiple hits → list candidates; 401 → “API key required/wrong”; empty model list → “server up but no models loaded”
-
----
-
-## 8. Eval pass
-
-Minimal hand-runner sketch:
-
-```python
-import json
-from pathlib import Path
-from safety_rag.config import load_settings
-from safety_rag.query import ask, retrieve
-
-settings = load_settings()
-for line in Path("evals/questions.jsonl").read_text().splitlines():
-    row = json.loads(line)
-    q = row["question"]
-    if "expected_source_substr" in row:
-        hits = retrieve(settings, q)
-        blob = " ".join(h["metadata"].get("source", "") for h in hits)
-        ok = row["expected_source_substr"] in blob
-        print(("OK" if ok else "MISS"), row["id"], "→", blob)
-    else:
-        ans = ask(settings, q).answer.lower()
-        ok = row.get("expected_contains", "don't know") in ans
-        print(("OK" if ok else "FAIL"), row["id"], ans[:120])
-```
-
-Don’t automate perfection on day one — log misses, then tweak `CHUNK_SIZE`, `TOP_K`, or the prompt.
-
----
-
-## 9. Custom corpus
-
-Same ingest path. Drop files in `data/raw/custom/`, rebuild, add questions that **only** those files can answer. That’s the FDE demo: public OSHA corpus + site SOPs.
-
----
-
-## Debugging cheat sheet
-
-| Symptom | Likely cause |
-|---|---|
-| `Connection refused` on ask | Nothing on that host/port; fix `OPENAI_BASE_URL` or start a server / widen scan range |
-| Multiple scan hits | Two stacks up — set `OPENAI_BASE_URL` or `OPENAI_PORT` |
-| `401` / invalid API key | Server requires Bearer; set `OPENAI_API_KEY` |
-| Wrong / unknown `model` | Stale hard-coded name; re-query `/v1/models` after switching models |
-| Empty `content`, non-empty reasoning | Reasoning model burned `max_tokens` on thinking — raise limit or read reasoning fields |
-| Empty retrieve | Forgot ingest, or wiped store, or path wrong |
-| Retrieve unrelated docs | Different embed model than ingest; too-large chunks; bad query |
-| LLM invents Site B LOTO | Prompt too weak / no score gate |
-| Ingest crashes mid-run | One bad PDF — isolate with try/except per file |
-| OOM on GPU | Chat model + giant embed batch; embed on CPU is fine |
-
-## Suggested spike order (half-day slices)
-
-1. config + llm pong  
-2. embeddings cosine check  
-3. ingest **one** PDF + retrieve LOTO  
-4. ask + refuse  
-5. full corpus ingest + eval walk  
-6. custom docs
+The first useful delivery is **Slice A passing on the existing index**. If an answer fails, first check whether the source was *retrieved*, then *offered*, then *selected*, then *rendered with its conditions intact*. Those are four different failure modes; changing the prompt only addresses one of them.
